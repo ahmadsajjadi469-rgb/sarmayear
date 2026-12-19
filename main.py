@@ -1,8 +1,11 @@
 
 import os
-import sqlite3
+import asyncio
+import psycopg
 from datetime import datetime
+from contextlib import asynccontextmanager
 
+from fastapi import FastAPI, Request
 from telegram import Update, ReplyKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -12,10 +15,14 @@ from telegram.ext import (
     filters,
 )
 
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_ID = int(os.environ["ADMIN_ID"])
 CARD_NUMBER = os.getenv("CARD_NUMBER", "")
-DB = "sarmayear.db"
+DATABASE_URL = os.environ["DATABASE_URL"]
+WEBHOOK_URL = os.environ["WEBHOOK_URL"].rstrip("/")
+PORT = int(os.getenv("PORT", "10000"))
+
+bot = Application.builder().token(TOKEN).build()
 
 USER_MENU = [
     ["💰 موجودی من", "📜 تاریخچه"],
@@ -30,34 +37,33 @@ ADMIN_MENU = [
 ]
 
 
-def connect():
-    return sqlite3.connect(DB)
+def db():
+    return psycopg.connect(DATABASE_URL)
 
 
-def setup():
-    with connect() as db:
-        db.execute("""
+def setup_db():
+    with db() as con:
+        con.execute("""
             CREATE TABLE IF NOT EXISTS users (
-                uid INTEGER PRIMARY KEY,
+                uid BIGINT PRIMARY KEY,
                 name TEXT,
-                balance REAL DEFAULT 0
+                balance NUMERIC DEFAULT 0
             )
         """)
-        db.execute("""
+        con.execute("""
             CREATE TABLE IF NOT EXISTS history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                uid INTEGER,
-                amount REAL,
+                id SERIAL PRIMARY KEY,
+                uid BIGINT,
+                amount NUMERIC,
                 action TEXT,
-                note TEXT,
                 created TEXT
             )
         """)
-        db.execute("""
+        con.execute("""
             CREATE TABLE IF NOT EXISTS requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                uid INTEGER,
-                amount REAL,
+                id SERIAL PRIMARY KEY,
+                uid BIGINT,
+                amount NUMERIC,
                 action TEXT,
                 status TEXT DEFAULT 'در انتظار',
                 created TEXT
@@ -65,121 +71,87 @@ def setup():
         """)
 
 
-def is_admin(uid):
+def admin(uid):
     return uid == ADMIN_ID
 
 
-def keyboard(uid):
-    return ADMIN_MENU if is_admin(uid) else USER_MENU
+def menu(uid):
+    return ADMIN_MENU if admin(uid) else USER_MENU
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
-    with connect() as db:
-        db.execute(
-            "INSERT OR IGNORE INTO users (uid, name) VALUES (?, ?)",
-            (user.id, user.full_name)
-        )
+    with db() as con:
+        con.execute("""
+            INSERT INTO users(uid, name)
+            VALUES (%s, %s)
+            ON CONFLICT(uid) DO UPDATE SET name = EXCLUDED.name
+        """, (user.id, user.full_name))
 
     await update.message.reply_text(
         f"سلام {user.first_name} 🌹\nبه سرمایه‌یار خوش آمدید.",
         reply_markup=ReplyKeyboardMarkup(
-            keyboard(user.id), resize_keyboard=True
+            menu(user.id), resize_keyboard=True
         )
     )
 
 
 async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-
-    with connect() as db:
-        row = db.execute(
-            "SELECT balance FROM users WHERE uid = ?", (uid,)
+    with db() as con:
+        row = con.execute(
+            "SELECT balance FROM users WHERE uid=%s",
+            (update.effective_user.id,)
         ).fetchone()
 
     amount = row[0] if row else 0
-    await update.message.reply_text(
-        f"💰 موجودی ثبت‌شده: {amount:,.2f}"
-    )
+    await update.message.reply_text(f"💰 موجودی ثبت‌شده: {amount}")
 
 
 async def history(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-
-    with connect() as db:
-        rows = db.execute("""
-            SELECT amount, action, note, created
-            FROM history WHERE uid = ?
+    with db() as con:
+        rows = con.execute("""
+            SELECT amount, action, created
+            FROM history WHERE uid=%s
             ORDER BY id DESC LIMIT 10
-        """, (uid,)).fetchall()
+        """, (update.effective_user.id,)).fetchall()
 
     if not rows:
-        await update.message.reply_text("هنوز سابقه‌ای ثبت نشده است.")
+        await update.message.reply_text("تاریخچه‌ای وجود ندارد.")
         return
 
     result = "📜 تاریخچه:\n\n"
-    for amount, action, note, created in rows:
-        result += (
-            f"نوع: {action}\n"
-            f"مبلغ: {amount:,.2f}\n"
-            f"توضیح: {note}\n"
-            f"تاریخ: {created}\n\n"
-        )
+    for amount, action, created in rows:
+        result += f"{action}: {amount}\n{created}\n\n"
 
     await update.message.reply_text(result)
 
 
 async def request_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not CARD_NUMBER:
-        await update.message.reply_text(
-            "شماره کارت توسط مدیر تنظیم نشده است."
-        )
+        await update.message.reply_text("شماره کارت تنظیم نشده است.")
         return
 
     context.user_data["mode"] = "deposit"
-
     await update.message.reply_text(
-        f"💳 اطلاعات واریز\n\n"
-        f"شماره کارت:\n{CARD_NUMBER}\n\n"
+        f"💳 اطلاعات واریز\n\nشماره کارت:\n{CARD_NUMBER}\n\n"
         "مبلغ موردنظر را وارد کنید."
     )
 
 
 async def withdraw_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["mode"] = "withdraw"
-    await update.message.reply_text("مبلغ درخواست را وارد کنید:")
-
-
-async def admin_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-
-    context.user_data["mode"] = "add"
-    await update.message.reply_text(
-        "شناسه کاربر و مبلغ را وارد کن:\n123456789 500"
-    )
-
-
-async def admin_remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-
-    context.user_data["mode"] = "remove"
-    await update.message.reply_text(
-        "شناسه کاربر و مبلغ را وارد کن:\n123456789 100"
-    )
+    await update.message.reply_text("مبلغ درخواست برداشت را وارد کنید.")
 
 
 async def requests_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
+    if not admin(update.effective_user.id):
         return
 
-    with connect() as db:
-        rows = db.execute("""
+    with db() as con:
+        rows = con.execute("""
             SELECT id, uid, amount, action, created
-            FROM requests
-            WHERE status = 'در انتظار'
+            FROM requests WHERE status='در انتظار'
             ORDER BY id
         """).fetchall()
 
@@ -187,13 +159,11 @@ async def requests_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("درخواستی وجود ندارد.")
         return
 
-    result = "📋 درخواست‌ها:\n\n"
+    result = "📋 درخواست‌های در انتظار:\n\n"
     for rid, uid, amount, action, created in rows:
         result += (
-            f"شماره درخواست: {rid}\n"
-            f"کاربر: {uid}\n"
-            f"نوع: {action}\n"
-            f"مبلغ: {amount:,.2f}\n"
+            f"شماره: {rid}\nکاربر: {uid}\n"
+            f"نوع: {action}\nمبلغ: {amount}\n"
             f"تاریخ: {created}\n\n"
         )
 
@@ -202,59 +172,41 @@ async def requests_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
+    if not admin(update.effective_user.id):
         return
-
     if not context.args:
         await update.message.reply_text("مثال: /approve 1")
         return
 
-    with connect() as db:
-        result = db.execute("""
-            UPDATE requests SET status = 'تأیید شد'
-            WHERE id = ? AND status = 'در انتظار'
-        """, (int(context.args[0]),))
+    with db() as con:
+        row = con.execute("""
+            UPDATE requests SET status='تأیید شد'
+            WHERE id=%s AND status='در انتظار'
+            RETURNING id
+        """, (int(context.args[0]),)).fetchone()
 
     await update.message.reply_text(
-        "درخواست تأیید شد." if result.rowcount
-        else "درخواست پیدا نشد یا قبلاً بررسی شده است."
+        "درخواست تأیید شد." if row else "درخواست پیدا نشد."
     )
 
 
 async def reject(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
+    if not admin(update.effective_user.id):
         return
-
     if not context.args:
         await update.message.reply_text("مثال: /reject 1")
         return
 
-    with connect() as db:
-        result = db.execute("""
-            UPDATE requests SET status = 'رد شد'
-            WHERE id = ? AND status = 'در انتظار'
-        """, (int(context.args[0]),))
+    with db() as con:
+        row = con.execute("""
+            UPDATE requests SET status='رد شد'
+            WHERE id=%s AND status='در انتظار'
+            RETURNING id
+        """, (int(context.args[0]),)).fetchone()
 
     await update.message.reply_text(
-        "درخواست رد شد." if result.rowcount
-        else "درخواست پیدا نشد یا قبلاً بررسی شده است."
+        "درخواست رد شد." if row else "درخواست پیدا نشد."
     )
-
-
-async def users_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-
-    with connect() as db:
-        rows = db.execute(
-            "SELECT uid, name, balance FROM users"
-        ).fetchall()
-
-    result = "👥 کاربران:\n\n"
-    for uid, name, amount in rows:
-        result += f"{name}\nشناسه: {uid}\nموجودی: {amount:,.2f}\n\n"
-
-    await update.message.reply_text(result or "کاربری وجود ندارد.")
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -265,45 +217,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if msg == "💰 موجودی من":
         await balance(update, context)
         return
-
     if msg == "📜 تاریخچه":
         await history(update, context)
         return
-
     if msg == "📥 درخواست واریز":
         await request_menu(update, context)
         return
-
     if msg == "📤 درخواست برداشت":
         await withdraw_menu(update, context)
         return
-
-    if msg == "➕ ثبت افزایش موجودی":
-        await admin_add(update, context)
-        return
-
-    if msg == "➖ ثبت کاهش موجودی":
-        await admin_remove(update, context)
-        return
-
     if msg == "📋 درخواست‌ها":
         await requests_list(update, context)
         return
-
-    if msg == "👥 کاربران":
-        await users_list(update, context)
-        return
-
     if msg == "🔙 منوی اصلی":
         context.user_data.clear()
         await update.message.reply_text(
             "منوی اصلی",
-            reply_markup=ReplyKeyboardMarkup(
-                keyboard(uid), resize_keyboard=True
-            )
+            reply_markup=ReplyKeyboardMarkup(menu(uid), resize_keyboard=True)
         )
         return
-
     if msg == "🆘 پشتیبانی":
         await update.message.reply_text("پیام خود را ارسال کنید.")
         return
@@ -318,94 +250,51 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         action = "واریز" if mode == "deposit" else "برداشت"
-
-        with connect() as db:
-            db.execute("""
-                INSERT INTO requests (uid, amount, action, created)
-                VALUES (?, ?, ?, ?)
-            """, (
-                uid, amount, action,
-                datetime.now().strftime("%Y-%m-%d %H:%M")
-            ))
+        with db() as con:
+            con.execute("""
+                INSERT INTO requests(uid, amount, action, created)
+                VALUES (%s, %s, %s, %s)
+            """, (uid, amount, action, datetime.now().isoformat()))
 
         context.user_data.clear()
-        await update.message.reply_text(
-            "درخواست ثبت شد و منتظر بررسی مدیر است."
-        )
-        return
-
-    if mode in ("add", "remove") and is_admin(uid):
-        try:
-            target, amount = msg.split()
-            target = int(target)
-            amount = float(amount.replace(",", ""))
-            if amount <= 0:
-                raise ValueError
-        except ValueError:
-            await update.message.reply_text(
-                "فرمت اشتباه است. مثال: 123456789 500"
-            )
-            return
-
-        with connect() as db:
-            user = db.execute(
-                "SELECT balance FROM users WHERE uid = ?", (target,)
-            ).fetchone()
-
-            if not user:
-                await update.message.reply_text("کاربر پیدا نشد.")
-                return
-
-            new_balance = (
-                user[0] + amount if mode == "add"
-                else user[0] - amount
-            )
-
-            if new_balance < 0:
-                await update.message.reply_text("موجودی کافی نیست.")
-                return
-
-            db.execute(
-                "UPDATE users SET balance = ? WHERE uid = ?",
-                (new_balance, target)
-            )
-
-            db.execute("""
-                INSERT INTO history
-                (uid, amount, action, note, created)
-                VALUES (?, ?, ?, ?, ?)
-            """, (
-                target, amount,
-                "افزایش موجودی" if mode == "add" else "کاهش موجودی",
-                "ثبت توسط مدیر",
-                datetime.now().strftime("%Y-%m-%d %H:%M")
-            ))
-
-        context.user_data.clear()
-        await update.message.reply_text("ثبت حسابداری انجام شد.")
+        await update.message.reply_text("درخواست ثبت شد و منتظر بررسی مدیر است.")
         return
 
     await update.message.reply_text("از منوی ربات استفاده کنید.")
 
 
-def main():
-    if not TOKEN or not ADMIN_ID:
-        raise RuntimeError("تنظیمات BOT_TOKEN و ADMIN_ID ناقص است.")
+bot.add_handler(CommandHandler("start", start))
+bot.add_handler(CommandHandler("approve", approve))
+bot.add_handler(CommandHandler("reject", reject))
+bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
 
-    setup()
 
-    app = Application.builder().token(TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("approve", approve))
-    app.add_handler(CommandHandler("reject", reject))
-    app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    setup_db()
+    await bot.initialize()
+    await bot.start()
+    await bot.bot.set_webhook(
+        url=f"{WEBHOOK_URL}/telegram",
+        allowed_updates=Update.ALL_TYPES
     )
+    yield
+    await bot.bot.delete_webhook()
+    await bot.stop()
+    await bot.shutdown()
 
-    print("SarmayeYar is running...")
-    app.run_polling()
+
+app = FastAPI(lifespan=lifespan)
 
 
-if __name__ == "__main__":
-    main()
+@app.get("/")
+async def home():
+    return {"status": "SarmayeYar is running"}
+
+
+@app.post("/telegram")
+async def telegram_webhook(request: Request):
+    data = await request.json()
+    update = Update.de_json(data, bot.bot)
+    await bot.process_update(update)
+    return {"ok": True}
